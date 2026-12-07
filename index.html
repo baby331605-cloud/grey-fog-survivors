@@ -254,12 +254,12 @@
     bonusDmg: 0, dmgMul: 1, cdr: 0, crit: 0, xpMul: 1,
     nextBoss: 120, nextElite: 45, burstMark: 0, spawnAcc: 0,
     autoPick: false, god: false, sound: true, debugMove: null,
-    shake: 0, choices: null, viewW: 800, viewH: 600, dpr: 1, fps: 60,
+    shake: 0, hitStop: 0, flash: 0, choices: null, viewW: 800, viewH: 600, dpr: 1, fps: 60,
     menuT: 0, menuCam: 0, menuMobs: [],
     player: {
       x: 0, y: 0, facing: 0, hp: 100, maxHp: 100, sp: 80, maxSp: 80,
       speed: 146, armor: 0, magnet: 150, regen: 0, spRegen: 12,
-      flash: 0, hurtClock: 0, spitClock: 0, walk: 0
+      flash: 0, hurtClock: 0, spitClock: 0, walk: 0, cast: null
     },
     cam: { x: 0, y: 0 },
     axis: { x: 0, y: 0, on: false },
@@ -275,6 +275,11 @@
   const enemyPool = [];
   const projPool = [];
   const gemPool = [];
+  const particlePool = [];
+  const floaterPool = [];
+  let audioUnlocked = false;
+  let noiseBuf = null;
+  let sfxAt = 0;
   let nextId = 1;
   let hitSerial = 1;
   let audioCtx = null;
@@ -511,30 +516,61 @@ const SPRITE_DATA = {
     setTimeout(() => { if (node.parentNode) node.remove(); }, 2400);
   }
 
-  function ensureAudio() {
-    if (!state.sound) return null;
+  function unlockAudio() {
+    if (!state.sound || audioUnlocked) return;
     try {
-      if (!audioCtx) audioCtx = new AudioContext();
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      return audioCtx;
-    } catch (err) {
-      state.sound = false;
-      return null;
-    }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      const pending = audioCtx.resume();
+      if (pending && typeof pending.then === 'function') pending.then(() => { audioUnlocked = audioCtx.state === 'running'; }).catch(() => {});
+      if (audioCtx.state === 'running') audioUnlocked = true;
+    } catch (err) { /* 需要使用者點一下才開始出聲 */ }
   }
   function tone(freq, dur, type, gain) {
-    const ac = ensureAudio();
-    if (!ac) return;
-    const osc = ac.createOscillator();
-    const amp = ac.createGain();
+    if (!audioUnlocked || !state.sound || !audioCtx || !(gain > 0)) return;
+    const osc = audioCtx.createOscillator();
+    const amp = audioCtx.createGain();
+    const now = audioCtx.currentTime;
     osc.type = type || 'square';
     osc.frequency.value = freq;
-    amp.gain.value = gain;
-    amp.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    amp.gain.setValueAtTime(gain, now);
+    amp.gain.exponentialRampToValueAtTime(0.001, now + dur);
     osc.connect(amp);
-    amp.connect(ac.destination);
-    osc.start();
-    osc.stop(ac.currentTime + dur);
+    amp.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }
+  function sfx(kind) {
+    if (!audioUnlocked || !state.sound || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    if ((kind === 'hit' || kind === 'crit') && now < sfxAt) return;
+    if (kind === 'hit' || kind === 'crit') sfxAt = now + 0.045;
+    if (kind === 'hit' || kind === 'crit' || kind === 'die') {
+      if (!noiseBuf) {
+        noiseBuf = audioCtx.createBuffer(1, 5000, audioCtx.sampleRate);
+        const data = noiseBuf.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / data.length);
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = noiseBuf;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = 'highpass';
+      filter.frequency.value = kind === 'crit' ? 980 : kind === 'die' ? 180 : 520;
+      const amp = audioCtx.createGain();
+      amp.gain.setValueAtTime(kind === 'crit' ? 0.07 : 0.04, now);
+      amp.gain.exponentialRampToValueAtTime(0.001, now + (kind === 'crit' ? 0.12 : 0.07));
+      src.connect(filter);
+      filter.connect(amp);
+      amp.connect(audioCtx.destination);
+      src.start(now);
+      src.stop(now + 0.14);
+      if (kind === 'crit') tone(540, 0.07, 'square', 0.025);
+      return;
+    }
+    if (kind === 'cast') tone(320, 0.045, 'square', 0.018);
+    else if (kind === 'heal') tone(680, 0.09, 'sine', 0.028);
+    else if (kind === 'boom') tone(140, 0.08, 'sawtooth', 0.03);
   }
 
   function syncHud() {
@@ -638,7 +674,7 @@ const SPRITE_DATA = {
     const p = state.player;
     p.x = 0; p.y = 0; p.facing = 0;
     p.hp = 100; p.maxHp = 100; p.sp = 80; p.maxSp = 80;
-    p.flash = 0; p.hurtClock = 0; p.spitClock = 0; p.walk = 0; p.look = false; p.moving = false;
+    p.flash = 0; p.hurtClock = 0; p.spitClock = 0; p.walk = 0; p.look = false; p.moving = false; p.cast = null;
     state.skills = [freshSkill(JOBS[jobId].start)];
     state.passives = [];
     recompute();
@@ -649,8 +685,8 @@ const SPRITE_DATA = {
     overlay.innerHTML = '';
     syncHud();
     updateHud();
-    ensureAudio();
-    tone(196, 0.08, 'square', 0.03);
+    unlockAudio();
+    sfx('cast');
   }
 
   function showMenu() {
@@ -768,7 +804,7 @@ const SPRITE_DATA = {
   }
   function beginHit() { hitSerial += 1; }
 
-  function deal(e, raw, unique) {
+  function deal(e, raw, unique, kind) {
     if (!e || e.dead || e.hp <= 0) return 0;
     if (unique) {
       if (e.hitMark === hitSerial) return 0;
@@ -776,21 +812,29 @@ const SPRITE_DATA = {
     }
     let crit = false;
     let amount = raw * state.dmgMul;
-    if (state.crit > 0 && Math.random() < state.crit) { amount *= 1.8; crit = true; }
+    if (kind !== 'poison' && state.crit > 0 && Math.random() < state.crit) { amount *= 1.8; crit = true; }
     if (e.reduction) amount *= (1 - e.reduction);
     amount = Math.max(1, amount);
     e.hp -= amount;
     state.damage += amount;
-    e.flash = 0.06;
+    e.flash = crit ? 0.14 : 0.08;
     e.hurtShow = 1.2;
+    e.squashT = crit ? 0.16 : 0.1;
     const dx = e.x - state.player.x;
     const dy = e.y - state.player.y;
     const dist = Math.hypot(dx, dy) || 1;
-    const knock = e.boss ? 2 : 8;
+    const knock = Math.min(e.boss ? 6 : 22, (e.boss ? 2 : 7) + amount * 0.08 + (crit ? 8 : 0));
     e.x += (dx / dist) * knock;
     e.y += (dy / dist) * knock;
-    floater(e.x, e.y - e.r - 8, Math.round(amount), crit);
-    puff(e.x, e.y, crit ? 5 : 2, crit ? '#8a4540' : '#6a655c');
+    const numKind = kind === 'poison' ? 'poison' : crit ? 'crit' : 'normal';
+    floater(e.x, e.y - e.r - 18, Math.round(amount), numKind);
+    spark(e.x, e.y, crit);
+    if (kind !== 'poison') sfx(crit ? 'crit' : 'hit');
+    state.shake = Math.min(16, state.shake + amount * 0.035 + (crit ? 3.5 : 0.4));
+    if (kind !== 'poison' && (crit || amount >= 42)) {
+      state.hitStop = Math.min(0.08, Math.max(state.hitStop, crit ? 0.07 : 0.045));
+      if (crit) state.flash = Math.max(state.flash, 0.55);
+    }
     if (e.hp <= 0) killEnemy(e);
     return amount;
   }
@@ -809,7 +853,10 @@ const SPRITE_DATA = {
       state.fades.push({ name: spriteKey(e), x: e.x, y: e.y, look: !!e.look, life: 0.42, max: 0.42 });
     }
     stain(e.x, e.y);
-    puff(e.x, e.y, 6, '#6e403c');
+    puff(e.x, e.y, 12, '#f2d2c4', 90);
+    puff(e.x, e.y, 6, '#a84840', 40);
+    pushFx({ kind: 'dust', x: e.x, y: e.y, r: e.boss ? 80 : 36, life: 0.28, max: 0.28 });
+    sfx('die');
     dropGem(e);
     if (e.type === 'bloater') queueBoom(e.x, e.y, 54, 22, 8 * touchScale(), 0);
     if (e.boss) {
@@ -833,20 +880,51 @@ const SPRITE_DATA = {
     g.x = x; g.y = y; g.value = value; g.dead = false; g.age = 0; g.seed = Math.random() * TAU;
     state.gems.push(g);
   }
-  function floater(x, y, text, crit) {
-    if (state.floaters.length > 42) return;
-    state.floaters.push({
-      x, y, text: String(text), crit: !!crit, life: 0.7, dead: false,
-      vx: (Math.random() - 0.5) * 36, vy: crit ? -150 : -120, base: y + 10, bounces: 0
-    });
+  function floater(x, y, text, kind) {
+    if (state.floaters.length >= 36) return;
+    const f = floaterPool.pop() || {};
+    const n = state.floaters.length;
+    f.x = x + ((n * 19) % 42) - 21;
+    f.y = y - (n % 3) * 12;
+    f.text = String(text) + (kind === 'crit' ? '!' : '');
+    f.kind = kind || 'normal';
+    f.life = f.kind === 'crit' ? 0.85 : 0.7;
+    f.max = f.life;
+    f.age = 0;
+    f.dead = false;
+    state.floaters.push(f);
   }
-  function puff(x, y, n, color) {
+  function puff(x, y, n, color, speed) {
+    const sp = speed || 70;
     for (let i = 0; i < n; i++) {
-      if (state.particles.length > 160) return;
+      if (state.particles.length >= 200) return;
+      const p = particlePool.pop() || {};
       const a = Math.random() * TAU;
-      const s = 20 + Math.random() * 70;
-      state.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.28 + Math.random() * 0.2, color, size: 2 + Math.random() * 2, dead: false });
+      const s = 16 + Math.random() * sp;
+      p.x = x; p.y = y;
+      p.vx = Math.cos(a) * s;
+      p.vy = Math.sin(a) * s - 10;
+      p.life = 0.28 + Math.random() * 0.22;
+      p.color = color;
+      p.size = 2 + Math.random() * 3;
+      p.dead = false;
+      state.particles.push(p);
     }
+  }
+  function spark(x, y, crit) {
+    puff(x, y, crit ? 7 : 3, crit ? '#ffd27a' : '#fff6e4', crit ? 120 : 70);
+    if (state.effects.length < 56) {
+      pushFx({ kind: 'mark', x, y, rot: Math.random() * Math.PI, life: crit ? 0.2 : 0.11, max: 0.2, crit: !!crit });
+    }
+  }
+  function pushFx(fx) {
+    if (state.effects.length > 70) return;
+    fx.dead = false;
+    state.effects.push(fx);
+  }
+  function scorch(x, y, r) {
+    if (state.hazards.length > 40) return;
+    state.hazards.push({ kind: 'scorch', x, y, r, life: 0.85, max: 0.85, dmg: 0, dead: false });
   }
   function stain(x, y) {
     state.stains.push({ x, y, r: 7 + Math.random() * 10, a: 0.18 + Math.random() * 0.14 });
@@ -959,6 +1037,7 @@ const SPRITE_DATA = {
 
   function updateEnemy(e, dt) {
     if (e.flash > 0) e.flash -= dt;
+    if (e.squashT > 0) e.squashT -= dt;
     if (e.hurtShow > 0) e.hurtShow -= dt;
     if (e.slowT > 0) e.slowT -= dt;
     if (e.dot > 0) {
@@ -966,7 +1045,7 @@ const SPRITE_DATA = {
       e.dotAcc += dt;
       if (e.dotAcc >= 0.45) {
         e.dotAcc = 0;
-        deal(e, e.dotDmg, false);
+        deal(e, e.dotDmg, false, 'poison');
       }
     }
     const px = state.player.x; const py = state.player.y;
@@ -1111,12 +1190,169 @@ const SPRITE_DATA = {
     state.projectiles.push(p);
   }
 
+  const CAST_STYLE = {
+    bash: 'slam', shield: 'spin', combo: 'jab', wave: 'swing',
+    firebolt: 'staff', firewall: 'plant', ice: 'staffice', thunder: 'raise',
+    double: 'bow2', rain: 'bowup', charge: 'bowsnap', burst: 'pop',
+    heal: 'pray', water: 'bless', orbs: 'spin', smite: 'strikeup',
+    poison: 'lunge', vial: 'toss', dagger: 'jab', shadow: 'flick',
+    cart: 'dash', hammer: 'slam', coin: 'toss', quake: 'stomp'
+  };
+  const CAST_DUR = {
+    bash: 0.42, shield: 0.36, combo: 0.3, wave: 0.38,
+    firebolt: 0.4, firewall: 0.44, ice: 0.38, thunder: 0.46,
+    double: 0.42, rain: 0.4, charge: 0.32, burst: 0.34,
+    heal: 0.5, water: 0.34, orbs: 0.3, smite: 0.4,
+    poison: 0.28, vial: 0.32, dagger: 0.26, shadow: 0.22,
+    cart: 0.36, hammer: 0.4, coin: 0.3, quake: 0.44
+  };
+  function beginCast(id, ang, evolved) {
+    state.player.cast = {
+      id, ang, evolved: !!evolved, t: 0,
+      dur: (CAST_DUR[id] || 0.32) * (evolved ? 1.2 : 1),
+      style: CAST_STYLE[id] || 'jab'
+    };
+    sfx(id === 'heal' ? 'heal' : 'cast');
+  }
+  function castPose(cast) {
+    const u = Math.min(1, cast.t / cast.dur);
+    const amp = cast.evolved ? 1.5 : 1;
+    const face = state.player.look ? -1 : 1;
+    const style = cast.style;
+    const wind = u < 0.36;
+    const strike = u >= 0.36 && u < 0.62;
+    const p = { x: 0, y: 0, rot: 0, sx: 1, sy: 1, glow: 0, ghost: 0, tint: null };
+    if (style === 'slam') {
+      if (wind) { p.sy = 0.78; p.sx = 1.14; p.y = 8 * amp; p.rot = -0.28 * face; }
+      else if (strike) { p.sy = 1.24; p.sx = 0.86; p.y = -8 * amp; p.rot = 0.5 * face; p.glow = 0.75; p.ghost = 12 * amp; p.tint = 'fire'; }
+      else { p.sy = 1.06; p.rot = 0.14 * face; p.glow = 0.2; }
+    } else if (style === 'staff' || style === 'staffice') {
+      if (wind) { p.y = -14 * amp; p.rot = -0.6 * face; p.glow = 0.4; }
+      else if (strike) { p.x = -12 * face * amp; p.rot = 0.22 * face; p.glow = 0.95; }
+      else { p.x = -4 * face; p.glow = 0.25; }
+      p.tint = style === 'staffice' ? 'ice' : 'fire';
+    } else if (style === 'bow2') {
+      const snap = (u % 0.5) / 0.5;
+      const pull = snap < 0.45;
+      p.x = (pull ? -14 : 10) * face * amp;
+      p.rot = (pull ? -0.18 : 0.22) * face;
+      p.sx = pull ? 0.92 : 1.1;
+      if (!pull) p.glow = 0.45;
+    } else if (style === 'bowup') {
+      p.y = wind ? -8 * amp : 2;
+      p.rot = (wind ? -0.45 : 0.16) * face;
+      p.glow = wind ? 0.2 : 0.5;
+    } else if (style === 'bowsnap') {
+      p.x = (wind ? -18 : 14) * face * amp;
+      p.sx = wind ? 0.88 : 1.14;
+      p.sy = wind ? 1.06 : 0.92;
+      p.glow = strike ? 0.65 : 0;
+    } else if (style === 'pray') {
+      p.y = -12 * amp * (u < 0.75 ? 1 : 0.45);
+      p.sy = 1.08;
+      p.glow = 0.4 + (strike ? 0.55 : 0.15);
+      p.tint = 'holy';
+    } else if (style === 'bless') {
+      p.y = wind ? 5 : -8 * amp;
+      p.sy = wind ? 0.88 : 1.1;
+      p.glow = 0.45;
+      p.tint = 'holy';
+    } else if (style === 'lunge') {
+      p.x = (wind ? -8 : 18) * face * amp;
+      p.rot = (wind ? -0.12 : 0.28) * face;
+      p.sx = strike ? 1.16 : 0.94;
+      p.sy = strike ? 0.88 : 1.06;
+      p.ghost = strike ? 18 * amp : 0;
+    } else if (style === 'jab') {
+      const k = Math.sin(u * Math.PI * (cast.id === 'combo' ? 3 : 2));
+      p.x = k * 14 * face * amp;
+      p.sx = 1 + Math.abs(k) * 0.1;
+      p.sy = 1 - Math.abs(k) * 0.06;
+    } else if (style === 'swing') {
+      p.rot = (-0.9 + u * 1.8) * face * amp;
+      p.x = Math.sin(u * Math.PI) * 8 * face;
+      p.glow = strike ? 0.5 : 0.15;
+    } else if (style === 'spin') {
+      p.rot = u * TAU * (cast.evolved ? 1.5 : 1) * face;
+      p.sx = 1.06;
+      p.sy = 0.96;
+      p.glow = 0.4;
+    } else if (style === 'dash') {
+      p.x = (wind ? -6 : 22) * face * amp;
+      p.rot = 0.38 * face;
+      p.sx = 1.14;
+      p.sy = 0.84;
+      p.ghost = 20 * amp;
+      p.glow = 0.35;
+    } else if (style === 'toss') {
+      p.y = wind ? 6 : -10 * amp;
+      p.rot = (wind ? 0.45 : -0.55) * face;
+      p.x = strike ? 10 * face * amp : 0;
+    } else if (style === 'plant') {
+      p.y = wind ? 8 * amp : -3;
+      p.sy = wind ? 0.78 : 1.16;
+      p.sx = wind ? 1.18 : 0.9;
+      p.glow = strike ? 0.7 : 0.25;
+      p.tint = 'fire';
+    } else if (style === 'raise') {
+      p.y = -16 * amp * Math.sin(Math.min(1, u * 1.3) * Math.PI * 0.5);
+      p.glow = 0.25 + u * 0.7;
+      p.tint = 'holy';
+      p.rot = Math.sin(u * 24) * 0.05 * amp;
+    } else if (style === 'pop') {
+      p.y = wind ? 4 : -4 * amp;
+      p.sy = wind ? 0.8 : 1.2;
+      p.sx = wind ? 1.16 : 0.9;
+      p.glow = strike ? 0.8 : 0.15;
+      p.tint = 'fire';
+    } else if (style === 'strikeup') {
+      p.y = wind ? -16 * amp : 4;
+      p.rot = (wind ? -0.2 : 0.35) * face;
+      p.glow = strike ? 0.9 : 0.3;
+      p.tint = 'holy';
+    } else if (style === 'flick') {
+      p.rot = (wind ? -0.7 : 0.9) * face * amp;
+      p.x = 8 * face * Math.sin(u * Math.PI);
+      p.ghost = strike ? 14 * amp : 0;
+      p.sx = 1.08;
+    } else if (style === 'stomp') {
+      if (wind) { p.y = -10 * amp; p.sy = 1.12; p.sx = 0.92; }
+      else if (strike) { p.y = 12 * amp; p.sy = 0.68; p.sx = 1.28; p.glow = 0.85; p.ghost = 10 * amp; }
+      else { p.sy = 0.9; p.y = 4; p.glow = 0.2; }
+    }
+    return p;
+  }
+  function castFx(id, ang, evolved, st) {
+    const amp = evolved ? 1.45 : 1;
+    const px = state.player.x;
+    const py = state.player.y;
+    if (id === 'bash' || id === 'hammer' || id === 'quake' || id === 'shield') {
+      pushFx({ kind: 'magnum', x: px, y: py, r: ((st.range || st.radius || 90) * amp), life: 0.4, max: 0.4 });
+      scorch(px + Math.cos(ang) * 20, py + Math.sin(ang) * 20, 28 * amp);
+      puff(px, py, evolved ? 14 : 8, '#ff9a42', 110);
+      sfx('boom');
+    } else if (id === 'firewall' || id === 'firebolt' || id === 'burst') {
+      pushFx({ kind: 'flash', x: px + Math.cos(ang) * 16, y: py + Math.sin(ang) * 16, life: 0.14, max: 0.14, color: '255,130,40' });
+      puff(px, py, 5, '#ffb15a', 60);
+    } else if (id === 'heal' || id === 'water' || id === 'smite') {
+      pushFx({ kind: 'holy', x: px, y: py, r: (st.radius || 78) * amp, life: 0.55, max: 0.55 });
+      puff(px, py - 20, 8, '#ffe7a8', 40);
+    } else if (id === 'poison' || id === 'vial') {
+      pushFx({ kind: 'poison', x: px + Math.cos(ang) * 28, y: py + Math.sin(ang) * 28, r: 42 * amp, life: 0.6, max: 0.6 });
+    } else if (id === 'cart') {
+      pushFx({ kind: 'dust', x: px, y: py, r: (st.radius || 80) * amp, life: 0.32, max: 0.32 });
+    } else if (id === 'ice') {
+      pushFx({ kind: 'flash', x: px, y: py, life: 0.16, max: 0.16, color: '170,220,255' });
+    }
+  }
   function castSkill(w, ang) {
     const st = skillStats(w.id, w.level, w.evolved);
     const def = SKILLS[w.id];
     if (state.player.sp < st.sp) return false;
     state.player.sp -= st.sp;
     w.interval = Math.max(0.2, st.cd / Math.max(0.2, 1 - state.cdr));
+    beginCast(w.id, ang, w.evolved);
+    castFx(w.id, ang, w.evolved, st);
     if (def.kind === 'cone') {
       beginHit();
       const range = st.range; const half = st.half;
@@ -1132,12 +1368,12 @@ const SPRITE_DATA = {
         if (Math.abs(diff) > half) continue;
         deal(e, st.dmg, true);
       }
-      state.effects.push({ kind: 'slash', angle: ang, range, half, tone: def.tone, life: 0.14, max: 0.14, dead: false });
+      pushFx({ kind: 'slash', angle: ang, range: range * (w.evolved ? 1.2 : 1), half, tone: def.tone, life: w.evolved ? 0.22 : 0.14, max: w.evolved ? 0.22 : 0.14 });
       state.shake = Math.min(6, state.shake + 1.2);
     } else if (def.kind === 'nova') {
       beginHit();
       areaDamage(state.player.x, state.player.y, st.radius, st.dmg, true, 0, 0, 0);
-      state.effects.push({ kind: 'ring', x: state.player.x, y: state.player.y, r: st.radius, tone: def.tone, life: 0.22, max: 0.22, dead: false });
+      pushFx({ kind: id === 'quake' ? 'magnum' : 'ring', x: state.player.x, y: state.player.y, r: st.radius * (w.evolved ? 1.25 : 1), tone: def.tone, life: 0.28, max: 0.28 });
     } else if (def.kind === 'bolt' || def.kind === 'bomb') {
       const count = st.count || 1;
       const spread = st.spread || 0.12;
@@ -1167,7 +1403,9 @@ const SPRITE_DATA = {
         }
         beginHit();
         areaDamage(x, y, st.radius || 32, st.dmg, true, 0, 0, 0);
-        state.effects.push({ kind: 'rain', x, y, r: st.radius || 32, tone: def.tone, life: 0.28, max: 0.28, dead: false });
+        const pillar = def.tone === 'fire' || def.tone === 'holy' || w.id === 'thunder' || w.id === 'smite';
+        pushFx({ kind: pillar ? 'pillar' : 'arrowrain', x, y, r: (st.radius || 32) * (w.evolved ? 1.3 : 1), tone: def.tone, life: 0.36, max: 0.36 });
+        if (pillar) scorch(x, y, 16);
       }
     } else if (def.kind === 'wall') {
       state.hazards.push({
@@ -1176,10 +1414,13 @@ const SPRITE_DATA = {
       });
     } else if (def.kind === 'heal') {
       const full = state.player.hp >= state.player.maxHp * 0.9;
-      if (!full) heal(st.heal);
+      if (!full) {
+        heal(st.heal);
+        floater(state.player.x, state.player.y - 40, Math.round(st.heal), 'heal');
+      }
       beginHit();
-      areaDamage(state.player.x, state.player.y, st.radius, full ? st.dmg : st.dmg * 0.35, true, 0, 0, 0);
-      state.effects.push({ kind: 'ring', x: state.player.x, y: state.player.y, r: st.radius, tone: 'holy', life: 0.28, max: 0.28, dead: false });
+      areaDamage(state.player.x, state.player.y, st.radius * (w.evolved ? 1.25 : 1), full ? st.dmg : st.dmg * 0.35, true, 0, 0, 0);
+      pushFx({ kind: 'holy', x: state.player.x, y: state.player.y, r: st.radius * (w.evolved ? 1.35 : 1), life: 0.55, max: 0.55 });
     } else if (def.kind === 'aura' || def.kind === 'orbit') {
       state.player.sp += st.sp;
       return false;
@@ -1203,6 +1444,8 @@ const SPRITE_DATA = {
         state.player.sp -= st.sp;
         w.acc = 0;
         paid = true;
+        beginCast(w.id, 0, w.evolved);
+        if (w.id === 'cart') pushFx({ kind: 'dust', x: state.player.x, y: state.player.y, r: st.radius * (w.evolved ? 1.3 : 1), life: 0.28, max: 0.28 });
       } else if (ready) w.acc = 0.2;
       for (let i = 0; i < blades; i++) {
         const a = w.spin + (i / blades) * TAU;
@@ -1251,6 +1494,7 @@ const SPRITE_DATA = {
         }
         continue;
       }
+      p.lx = p.x; p.ly = p.y;
       p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
       if (p.life <= 0) { p.dead = true; continue; }
       if (p.team === 'enemy') {
@@ -1269,6 +1513,7 @@ const SPRITE_DATA = {
         if (dx * dx + dy * dy <= (e.r + p.r) * (e.r + p.r)) {
           p.seen.add(e.id);
           deal(e, p.dmg, false);
+          if (p.tone === 'arrow' || p.tone === 'fire') spark(e.x, e.y, false);
           if (p.slow) e.slowT = Math.max(e.slowT, p.slow);
           if (p.dot) { e.dot = Math.max(e.dot, p.dotTime || 2); e.dotDmg = Math.max(e.dotDmg, p.dot); }
           p.pierce -= 1;
@@ -1315,9 +1560,11 @@ const SPRITE_DATA = {
       }
       if (h.life <= 0) {
         h.dead = true;
-        const dx = state.player.x - h.x; const dy = state.player.y - h.y;
-        if (dx * dx + dy * dy <= h.r * h.r) hurt(h.dmg);
-        state.effects.push({ kind: 'ring', x: h.x, y: h.y, r: h.r, tone: 'fire', life: 0.16, max: 0.16, dead: false });
+        if (h.kind === 'slam') {
+          const dx = state.player.x - h.x; const dy = state.player.y - h.y;
+          if (dx * dx + dy * dy <= h.r * h.r) hurt(h.dmg);
+          pushFx({ kind: 'dust', x: h.x, y: h.y, r: h.r, life: 0.2, max: 0.2 });
+        }
       }
     }
   }
@@ -1335,7 +1582,9 @@ const SPRITE_DATA = {
         hurt(b.playerDmg);
         playerHits += 1;
       }
-      state.effects.push({ kind: 'ring', x: b.x, y: b.y, r: b.r, tone: 'fire', life: 0.22, max: 0.22, dead: false });
+      pushFx({ kind: b.playerDmg ? 'dust' : 'magnum', x: b.x, y: b.y, r: b.r, life: 0.32, max: 0.32 });
+      if (!b.playerDmg) scorch(b.x, b.y, b.r * 0.45);
+      puff(b.x, b.y, 6, b.playerDmg ? '#c8b8a0' : '#ffb15a', 80);
     }
   }
   function compact(arr, pool) {
@@ -1604,17 +1853,15 @@ const SPRITE_DATA = {
       p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
       if (p.life <= 0) p.dead = true;
     }
-    compact(state.particles, null);
+    compact(state.particles, particlePool);
     for (let i = 0; i < state.floaters.length; i++) {
       const f = state.floaters[i];
+      f.age += dt;
       f.life -= dt;
-      f.vy += 520 * dt;
-      f.x += f.vx * dt;
-      f.y += f.vy * dt;
-      if (f.y > f.base && f.bounces < 1) { f.y = f.base; f.vy *= -0.42; f.bounces += 1; }
+      f.y -= (f.kind === 'crit' ? 48 : 32) * dt;
       if (f.life <= 0) f.dead = true;
     }
-    compact(state.floaters, null);
+    compact(state.floaters, floaterPool);
     compact(state.hazards, null);
     compact(state.booms, null);
     for (let i = 0; i < state.fades.length; i++) {
@@ -1706,7 +1953,7 @@ const SPRITE_DATA = {
     ctx.globalAlpha = 1;
   }
 
-  function drawActor(name, x, y, lookLeft, flash, phase, moving, alpha, shrink) {
+  function drawActor(name, x, y, lookLeft, flash, phase, moving, alpha, shrink, rot, esx, esy) {
     const set = baked[name];
     if (!set) return;
     const img = flash ? (lookLeft ? set.leftFlash : set.rightFlash) : (lookLeft ? set.left : set.right);
@@ -1718,11 +1965,12 @@ const SPRITE_DATA = {
     ctx.save();
     ctx.globalAlpha = alpha == null ? 1 : alpha;
     ctx.translate(x, y + bob);
+    if (rot) ctx.rotate(rot);
     ctx.fillStyle = 'rgba(10, 14, 16, 0.3)';
     ctx.beginPath();
     ctx.ellipse(0, 4, Math.max(10, dw * 0.36), 6, 0, 0, TAU);
     ctx.fill();
-    ctx.scale(1 + wave * 0.05, 1 - wave * 0.07);
+    ctx.scale((1 + wave * 0.05) * (esx || 1), (1 - wave * 0.07) * (esy || 1));
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(img, -dw / 2, -dh, dw, dh);
     ctx.restore();
@@ -1796,6 +2044,16 @@ const SPRITE_DATA = {
   function drawHazards() {
     for (let i = 0; i < state.hazards.length; i++) {
       const h = state.hazards[i];
+      if (h.kind === 'scorch') {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, h.life / h.max) * 0.5;
+        ctx.fillStyle = '#7a3418';
+        ctx.beginPath();
+        ctx.ellipse(h.x, h.y, h.r, h.r * 0.5, 0, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+        continue;
+      }
       if (h.kind === 'wall') {
         ctx.save();
         ctx.translate(h.x, h.y);
@@ -1831,8 +2089,32 @@ const SPRITE_DATA = {
     }
   }
   function drawPlayer() {
-    const phase = state.player.moving ? state.player.walk : state.time * 1.6;
-    drawActor('job-' + state.job, state.player.x, state.player.y, state.player.look, state.player.flash > 0, phase, state.player.moving, 1, 1);
+    const cast = state.player.cast;
+    const pose = cast ? castPose(cast) : null;
+    const face = state.player.look ? -1 : 1;
+    const phase = state.player.moving && !cast ? state.player.walk : state.time * 1.6;
+    const moving = state.player.moving && !cast;
+    const x = state.player.x + (pose ? pose.x : 0);
+    const y = state.player.y + (pose ? pose.y : 0);
+    const name = 'job-' + state.job;
+    if (pose && pose.ghost) {
+      drawActor(name, x - pose.ghost * face, y, state.player.look, false, phase, false, 0.28, 1, pose.rot, pose.sx, pose.sy);
+    }
+    drawActor(name, x, y, state.player.look, state.player.flash > 0, phase, moving, 1, 1, pose ? pose.rot : 0, pose ? pose.sx : 1, pose ? pose.sy : 1);
+    if (pose && pose.glow > 0.04) {
+      const tint = pose.tint === 'fire' ? '255,120,40' : pose.tint === 'ice' ? '150,210,255' : pose.tint === 'holy' ? '255,226,150' : '230,230,220';
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const rad = cast.evolved ? 70 : 48;
+      const g = ctx.createRadialGradient(x, y - 24, 4, x, y - 24, rad);
+      g.addColorStop(0, 'rgba(' + tint + ',' + pose.glow + ')');
+      g.addColorStop(1, 'rgba(' + tint + ',0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y - 24, rad, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
   }
   function drawBars(x, y, w, hp, sp) {
     ctx.fillStyle = '#e4e0d6';
@@ -1850,7 +2132,14 @@ const SPRITE_DATA = {
   }
   function drawEnemy(e) {
     const phase = state.time * (e.type === 'runner' ? 11 : 7) + e.phase;
-    drawActor(spriteKey(e), e.x, e.y, e.look, e.flash > 0, phase, true, 1, 1);
+    let esx = 1;
+    let esy = 1;
+    if (e.squashT > 0) {
+      const k = Math.min(1, e.squashT / 0.14);
+      esy = 1 - 0.32 * k;
+      esx = 1 + 0.22 * k;
+    }
+    drawActor(spriteKey(e), e.x, e.y, e.look, e.flash > 0, phase, true, 1, 1, 0, esx, esy);
     if (e.boss || e.elite || e.hurtShow > 0) {
       const bw = e.boss ? 64 : 36;
       const by = e.y + (e.boss ? 10 : 6);
@@ -1918,13 +2207,43 @@ const SPRITE_DATA = {
       }
       const y = p.y - (p.hop || 0);
       ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      if (p.tone === 'fire') {
+        ctx.strokeStyle = 'rgba(255, 120, 40, 0.85)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(p.lx || p.x, (p.ly || p.y));
+        ctx.lineTo(p.x, y);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255, 210, 120, 0.9)';
+        ctx.beginPath();
+        ctx.arc(p.x, y, 5, 0, TAU);
+        ctx.fill();
+      } else if (p.tone === 'arrow') {
+        ctx.strokeStyle = 'rgba(255, 244, 220, 0.9)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(p.lx || p.x, p.ly || p.y);
+        ctx.lineTo(p.x, y);
+        ctx.stroke();
+      } else if (p.tone === 'poison') {
+        ctx.fillStyle = 'rgba(90, 200, 80, 0.75)';
+        ctx.beginPath();
+        ctx.arc(p.x, y, 5, 0, TAU);
+        ctx.fill();
+      } else if (p.tone === 'ice') {
+        ctx.fillStyle = 'rgba(180, 230, 255, 0.85)';
+        ctx.beginPath();
+        ctx.arc(p.x, y, 4, 0, TAU);
+        ctx.fill();
+      }
+      ctx.restore();
+      ctx.save();
       ctx.translate(p.x, y);
       ctx.rotate(Math.atan2(p.vy, p.vx));
-      const color = p.tone === 'fire' ? '#a86858' : p.tone === 'ice' ? '#9eb4bc' : p.tone === 'poison' ? '#7d9074' : p.tone === 'gold' ? '#c2b48a' : p.tone === 'arrow' ? '#d9d4c8' : '#e4e0d6';
-      ctx.fillStyle = '#14181c';
-      ctx.fillRect(-8, -3, 16, 6);
+      const color = p.tone === 'fire' ? '#ffb15a' : p.tone === 'ice' ? '#d7f4ff' : p.tone === 'poison' ? '#8dE07a' : p.tone === 'gold' ? '#f0d48a' : p.tone === 'arrow' ? '#fff6e8' : '#f4f0e6';
       ctx.fillStyle = color;
-      ctx.fillRect(-7, -2, 14, 4);
+      ctx.fillRect(p.tone === 'arrow' ? -16 : -10, -2, p.tone === 'arrow' ? 22 : 16, 4);
       ctx.restore();
     }
   }
@@ -1933,34 +2252,117 @@ const SPRITE_DATA = {
     ctx.lineJoin = 'round';
     for (let i = 0; i < state.effects.length; i++) {
       const e = state.effects[i];
-      const u = Math.max(0, e.life / e.max);
+      const u = Math.max(0, e.life / (e.max || 0.2));
+      const grow = 1 - u;
       if (e.kind === 'slash') {
         ctx.beginPath();
         ctx.arc(state.player.x, state.player.y, e.range * 0.72, e.angle - e.half, e.angle + e.half);
-        ctx.strokeStyle = 'rgba(232, 228, 216, ' + u + ')';
-        ctx.lineWidth = 5;
+        ctx.strokeStyle = 'rgba(255, 236, 210, ' + u + ')';
+        ctx.lineWidth = 7;
         ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(state.player.x, state.player.y, e.range * 0.55, e.angle - e.half * 0.8, e.angle + e.half * 0.8);
-        ctx.strokeStyle = 'rgba(160, 92, 84, ' + u + ')';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      } else if (e.kind === 'ring') {
-        ctx.beginPath();
-        ctx.arc(e.x, e.y, Math.max(4, e.r * (1 - u * 0.25)), 0, TAU);
-        ctx.strokeStyle = 'rgba(214, 206, 190, ' + u + ')';
+        ctx.strokeStyle = 'rgba(255, 90, 40, ' + (u * 0.85) + ')';
         ctx.lineWidth = 3;
         ctx.stroke();
-      } else if (e.kind === 'rain') {
-        ctx.strokeStyle = 'rgba(220, 216, 206, ' + u + ')';
-        ctx.lineWidth = 2;
-        for (let s = 0; s < 4; s++) {
-          const x = e.x + (s - 1.5) * 7;
+      } else if (e.kind === 'magnum') {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (let ring = 0; ring < 3; ring++) {
+          const rr = e.r * (0.25 + grow * (0.55 + ring * 0.22));
           ctx.beginPath();
-          ctx.moveTo(x, e.y - 16 - s * 3);
-          ctx.lineTo(x - 2, e.y);
+          ctx.arc(e.x, e.y, rr, 0, TAU);
+          ctx.strokeStyle = ring === 0 ? 'rgba(255, 220, 120, ' + u + ')' : 'rgba(255, 90, 30, ' + (u * 0.75) + ')';
+          ctx.lineWidth = 8 - ring * 2;
           ctx.stroke();
         }
+        ctx.fillStyle = 'rgba(255, 80, 20, ' + (u * 0.22) + ')';
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, e.r * grow, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      } else if (e.kind === 'pillar') {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const tall = 70 + (e.r || 30);
+        const col = e.tone === 'holy' ? '255, 230, 160' : '255, 140, 40';
+        ctx.fillStyle = 'rgba(' + col + ', ' + (u * 0.35) + ')';
+        ctx.fillRect(e.x - 10, e.y - tall, 20, tall);
+        ctx.fillStyle = 'rgba(255, 250, 220, ' + (u * 0.8) + ')';
+        ctx.fillRect(e.x - 3, e.y - tall, 6, tall);
+        ctx.restore();
+      } else if (e.kind === 'holy') {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const tall = 90 * (0.6 + grow);
+        ctx.fillStyle = 'rgba(255, 236, 170, ' + (u * 0.35) + ')';
+        ctx.fillRect(e.x - 8, e.y - tall, 16, tall);
+        for (let c = 0; c < 4; c++) {
+          const cy = e.y - ((state.time * 80 + c * 24) % tall);
+          ctx.strokeStyle = 'rgba(255, 244, 200, ' + u + ')';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(e.x - 6, cy);
+          ctx.lineTo(e.x + 6, cy);
+          ctx.moveTo(e.x, cy - 6);
+          ctx.lineTo(e.x, cy + 6);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (e.kind === 'poison') {
+        ctx.fillStyle = 'rgba(70, 170, 60, ' + (u * 0.28) + ')';
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, e.r * (0.7 + grow * 0.4), 0, TAU);
+        ctx.fill();
+        for (let b = 0; b < 5; b++) {
+          const by = e.y - ((state.time * 36 + b * 10) % (e.r || 30));
+          const bx = e.x + Math.sin(state.time * 3 + b) * 12;
+          ctx.fillStyle = 'rgba(120, 220, 90, ' + u + ')';
+          ctx.beginPath();
+          ctx.arc(bx, by, 3 + (b % 2), 0, TAU);
+          ctx.fill();
+        }
+      } else if (e.kind === 'dust') {
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, Math.max(6, e.r * grow), 0, TAU);
+        ctx.strokeStyle = 'rgba(220, 210, 190, ' + u + ')';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+      } else if (e.kind === 'arrowrain') {
+        ctx.strokeStyle = 'rgba(255, 248, 230, ' + u + ')';
+        ctx.lineWidth = 2;
+        for (let s = 0; s < 4; s++) {
+          const x = e.x + (s - 1.5) * 8;
+          ctx.beginPath();
+          ctx.moveTo(x, e.y - 28);
+          ctx.lineTo(x - 3, e.y);
+          ctx.stroke();
+        }
+      } else if (e.kind === 'mark') {
+        ctx.save();
+        ctx.translate(e.x, e.y);
+        ctx.rotate(e.rot || 0);
+        ctx.strokeStyle = e.crit ? 'rgba(255, 190, 60, ' + u + ')' : 'rgba(255, 250, 240, ' + u + ')';
+        ctx.lineWidth = e.crit ? 4 : 2;
+        ctx.beginPath();
+        ctx.moveTo(-12, -8);
+        ctx.lineTo(12, 8);
+        ctx.moveTo(-10, 8);
+        ctx.lineTo(10, -6);
+        ctx.stroke();
+        ctx.restore();
+      } else if (e.kind === 'flash') {
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = 'rgba(' + (e.color || '255,200,120') + ', ' + u + ')';
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, 22 + grow * 10, 0, TAU);
+        ctx.fill();
+        ctx.restore();
+      } else if (e.kind === 'ring') {
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, Math.max(4, e.r * (0.4 + grow * 0.6)), 0, TAU);
+        ctx.strokeStyle = 'rgba(255, 236, 210, ' + u + ')';
+        ctx.lineWidth = 3;
+        ctx.stroke();
       }
     }
   }
@@ -1976,15 +2378,21 @@ const SPRITE_DATA = {
   function drawFloaters() {
     ctx.textAlign = 'center';
     ctx.lineJoin = 'round';
+    ctx.lineWidth = 6;
     for (let i = 0; i < state.floaters.length; i++) {
       const f = state.floaters[i];
-      ctx.globalAlpha = Math.max(0, Math.min(1, f.life * 1.8));
-      ctx.font = (f.crit ? '700 22px ' : '700 16px ') + '"Microsoft JhengHei", "PingFang TC", "WenQuanYi Micro Hei", sans-serif';
-      ctx.lineWidth = 3;
+      const pop = f.age < 0.12 ? 0.45 + (f.age / 0.12) * 0.9 : 1;
+      const size = f.kind === 'crit' ? 46 : f.kind === 'heal' ? 32 : f.kind === 'poison' ? 28 : 34;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, Math.min(1, f.life / (f.max || 0.7)));
+      ctx.translate(f.x, f.y);
+      ctx.scale(pop, pop);
+      ctx.font = '800 ' + size + 'px "Microsoft JhengHei", "PingFang TC", "WenQuanYi Micro Hei", sans-serif';
       ctx.strokeStyle = '#14181c';
-      ctx.strokeText(f.text, f.x, f.y);
-      ctx.fillStyle = f.crit ? '#e07068' : '#f7f4ec';
-      ctx.fillText(f.text, f.x, f.y);
+      ctx.strokeText(f.text, 0, 0);
+      ctx.fillStyle = f.kind === 'crit' ? '#ffb020' : f.kind === 'heal' ? '#7dE08a' : f.kind === 'poison' ? '#c58bff' : '#f7f4ec';
+      ctx.fillText(f.text, 0, 0);
+      ctx.restore();
     }
     ctx.globalAlpha = 1;
   }
@@ -2020,6 +2428,10 @@ const SPRITE_DATA = {
       ctx.fillStyle = 'rgba(90, 24, 22, 0.22)';
       ctx.fillRect(0, 0, w, h);
     }
+    if (state.flash > 0) {
+      ctx.fillStyle = 'rgba(255, 214, 140, ' + Math.min(0.45, state.flash) + ')';
+      ctx.fillRect(0, 0, w, h);
+    }
     if (grainPat) {
       ctx.globalAlpha = 0.12;
       ctx.fillStyle = grainPat;
@@ -2039,7 +2451,8 @@ const SPRITE_DATA = {
       skills: state.skills.map((w) => ({ id: w.id, name: w.evolved ? SKILLS[w.id].evoName : SKILLS[w.id].name, level: w.level, evolved: !!w.evolved })),
       passives: state.passives.map((p) => ({ id: p.id, name: PASSIVES[p.id].name, level: p.level })),
       choices: state.choices ? state.choices.map((c) => c.title) : null,
-      damage: state.damage, fps: state.fps, gemsGot: state.gemsGot, selectedJob: state.selectedJob
+      damage: state.damage, fps: state.fps, gemsGot: state.gemsGot, selectedJob: state.selectedJob,
+      cast: state.player.cast ? { id: state.player.cast.id, style: state.player.cast.style, evolved: state.player.cast.evolved } : null
     };
   }
 
@@ -2052,7 +2465,18 @@ const SPRITE_DATA = {
     last = now;
     if (dt > 0) {
       state.fps = state.fps * 0.9 + (1 / dt) * 0.1;
-      update(dt);
+      if (state.player.cast) {
+        state.player.cast.t += dt;
+        if (state.player.cast.t >= state.player.cast.dur) state.player.cast = null;
+      }
+      if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.4);
+      let sim = dt;
+      if (state.hitStop > 0) {
+        state.hitStop -= dt;
+        if (state.hitStop < 0) state.hitStop = 0;
+        sim = dt * 0.04;
+      }
+      update(sim);
     }
     render();
     requestAnimationFrame(frame);
@@ -2063,7 +2487,9 @@ const SPRITE_DATA = {
     updatePlay(dt);
   }
 
+  window.addEventListener('pointerdown', () => unlockAudio(), { passive: true });
   overlay.addEventListener('click', (ev) => {
+    unlockAudio();
     const jobBtn = ev.target.closest('[data-job]');
     if (jobBtn) { selectJob(jobBtn.dataset.job); return; }
     const target = ev.target.closest('[data-act]');
@@ -2079,9 +2505,10 @@ const SPRITE_DATA = {
     ev.stopPropagation();
     state.sound = !state.sound;
     ev.currentTarget.textContent = state.sound ? '音效：開' : '音效：關';
-    if (state.sound) ensureAudio();
+    unlockAudio();
   });
   window.addEventListener('keydown', (ev) => {
+    unlockAudio();
     const map = { KeyW: 'u', KeyA: 'l', KeyS: 'd', KeyD: 'r', ArrowUp: 'u', ArrowLeft: 'l', ArrowDown: 'd', ArrowRight: 'r' };
     if (state.mode === 'menu' && (ev.code === 'ArrowLeft' || ev.code === 'ArrowRight')) {
       const idx = JOB_IDS.indexOf(state.selectedJob);
@@ -2187,6 +2614,11 @@ const SPRITE_DATA = {
       const e = nearest(1200);
       if (!e) return { x: 1, y: 0 };
       return { x: e.x - state.player.x, y: e.y - state.player.y };
+    },
+    pose(id, evolved) {
+      beginCast(id, 0.4, !!evolved);
+      castFx(id, 0.4, !!evolved, skillStats(id, evolved ? 8 : 1, !!evolved));
+      return state.player.cast;
     },
     placeBoss() {
       const e = spawnExact('boss', state.player.x + 180, state.player.y - 8);
